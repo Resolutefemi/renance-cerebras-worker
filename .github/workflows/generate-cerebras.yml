@@ -1,0 +1,58 @@
+name: Generate Courses (Cerebras Paced)
+
+on:
+  workflow_dispatch:
+    inputs:
+      course_limit:
+        description: "Max courses to process (0 = all remaining)"
+        required: false
+        default: "50"
+        type: string
+      tpm_limit:
+        description: "Rolling tokens-per-minute cap (120000 = 80% of 150k)"
+        required: false
+        default: "120000"
+        type: string
+      max_workers:
+        description: "Concurrent workers per section"
+        required: false
+        default: "4"
+        type: string
+      min_crs_num:
+        description: "Minimum numeric CRS id (15911 = new MonoEd courses)"
+        required: false
+        default: "15911"
+        type: string
+      gap_fill:
+        description: "Also fill missing units in existing partial packs"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install boto3 psycopg2-binary
+
+      - name: Run paced Cerebras generator
+        env:
+          CEREBRAS_API_KEYS: ${{ secrets.CEREBRAS_API_KEYS }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
+          COURSE_LIMIT: ${{ github.event.inputs.course_limit || '50' }}
+          TPM_LIMIT: ${{ github.event.inputs.tpm_limit || '120000' }}
+          MAX_WORKERS: ${{ github.event.inputs.max_workers || '4' }}
+          MIN_CRS_NUM: ${{ github.event.inputs.min_crs_num || '15911' }}
+          GAP_FILL: ${{ github.event.inputs.gap_fill || 'true' }}
+        run: python3 generate_cerebras.py
