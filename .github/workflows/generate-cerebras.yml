@@ -51,7 +51,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SUPABASE_DATABASE_URL: ${{ secrets.SUPABASE_DATABASE_URL }}
           COURSE_LIMIT: ${{ github.event.inputs.course_limit || '0' }}
-          TPM_LIMIT: ${{ github.event.inputs.tpm_limit || '360000' }}
+          TPM_LIMIT: ${{ github.event.inputs.tpm_limit || '435000' }}
           MAX_WORKERS: ${{ github.event.inputs.max_workers || '12' }}
           MIN_CRS_NUM: ${{ github.event.inputs.min_crs_num || '15911' }}
           GAP_FILL: ${{ github.event.inputs.gap_fill || 'true' }}
