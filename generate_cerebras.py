@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Cerebras qwen-3.8-27b paced batch worker for Renance university courses.
+High-throughput Cerebras qwen-3.8-27b batch worker for Renance university courses.
 
-- Strictly respects the tokens-per-minute (TPM) window using a rolling 60s
-  token-bucket pacer (default: 120,000 TPM per run, 80% of Cerebras's 150k cap).
-- Processes courses section-by-section so each burst stays small and clean.
-- Supports gap-filling missing units in existing partial packs AND generating
-  brand-new courses from learn.courses (CRS-15911+ by default, or any course).
+- Independent per-key rolling 60s TPM buckets (default: 145,000 TPM per account/key).
+- Global flat unit queue across ALL queued courses so every worker stays busy
+  (zero idle threads waiting on section barriers or 1-unit gap-fills).
+- Fast JSON retry with tolerant backslash escaping for math/engineering courses.
+- Automatically uploads each course to R2 and upserts learn.course_packs the
+  moment all of that course's pending units finish.
 - All credentials are read strictly from environment variables / GitHub Secrets.
 """
 import collections
@@ -32,9 +33,10 @@ if not CER_KEYS:
     raise SystemExit("No CEREBRAS_API_KEYS environment variable set.")
 
 MODEL = os.environ.get("CEREBRAS_MODEL", "qwen-3.8-27b")
-TPM_LIMIT = int(os.environ.get("TPM_LIMIT", "120000") or "120000")
-MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "4") or "4")
-COURSE_LIMIT = int(os.environ.get("COURSE_LIMIT", "50") or "50")
+# Per-key TPM cap (default 145,000 because keys are on separate accounts)
+PER_KEY_TPM = int(os.environ.get("PER_KEY_TPM", "145000") or "145000")
+MAX_WORKERS = int(os.environ.get("MAX_WORKERS", str(max(4, 4 * len(CER_KEYS)))))
+COURSE_LIMIT = int(os.environ.get("COURSE_LIMIT", "0") or "0")
 MIN_CRS_NUM = int(os.environ.get("MIN_CRS_NUM", "15911") or "15911")
 GAP_FILL = os.environ.get("GAP_FILL", "true").strip().lower() not in ("0", "false", "no")
 
@@ -42,20 +44,9 @@ R2_ENDPOINT = f"https://{os.environ['R2_ACCOUNT_ID']}.r2.cloudflarestorage.com"
 R2_BUCKET = os.environ.get("R2_BUCKET", "renance")
 DB_URL = os.environ["SUPABASE_DATABASE_URL"]
 
-_rr_idx = 0
-_rr_lock = threading.Lock()
-
-
-def next_key() -> str:
-    global _rr_idx
-    with _rr_lock:
-        k = CER_KEYS[_rr_idx % len(CER_KEYS)]
-        _rr_idx += 1
-        return k
-
 
 class RollingTPMLimiter:
-    """Thread-safe rolling 60-second token-bucket pacer."""
+    """Thread-safe rolling 60-second token-bucket pacer for a single API key."""
 
     def __init__(self, limit_per_min: int):
         self.limit = limit_per_min
@@ -67,17 +58,16 @@ class RollingTPMLimiter:
         while self.events and self.events[0][0] < cutoff:
             self.events.popleft()
 
-    def acquire(self, est_tokens: int):
-        while True:
-            with self.lock:
-                now = time.monotonic()
-                self._prune(now)
-                used = sum(t for _, t in self.events)
-                if used + est_tokens <= self.limit or not self.events:
-                    self.events.append((now, est_tokens))
-                    return
-                wait = max(0.5, (self.events[0][0] + 60.0) - now + 0.2)
-            time.sleep(min(wait, 10.0))
+    def try_acquire(self, est_tokens: int) -> float:
+        """Returns 0.0 if acquired, else seconds to wait."""
+        with self.lock:
+            now = time.monotonic()
+            self._prune(now)
+            used = sum(t for _, t in self.events)
+            if used + est_tokens <= self.limit or not self.events:
+                self.events.append((now, est_tokens))
+                return 0.0
+            return max(0.25, (self.events[0][0] + 60.0) - now + 0.1)
 
     def adjust(self, actual_tokens: int, est_tokens: int):
         diff = actual_tokens - est_tokens
@@ -86,7 +76,27 @@ class RollingTPMLimiter:
                 self.events.append((time.monotonic(), diff))
 
 
-TPM = RollingTPMLimiter(TPM_LIMIT)
+LIMITERS = [RollingTPMLimiter(PER_KEY_TPM) for _ in CER_KEYS]
+_rr_idx = 0
+_rr_lock = threading.Lock()
+
+
+def acquire_best_key(est_tokens: int) -> tuple[int, str]:
+    """Pick the first key with TPM headroom; otherwise sleep briefly for the soonest one."""
+    global _rr_idx
+    while True:
+        with _rr_lock:
+            start = _rr_idx
+            _rr_idx += 1
+        min_wait = 10.0
+        for offset in range(len(CER_KEYS)):
+            idx = (start + offset) % len(CER_KEYS)
+            wait = LIMITERS[idx].try_acquire(est_tokens)
+            if wait == 0.0:
+                return idx, CER_KEYS[idx]
+            if wait < min_wait:
+                min_wait = wait
+        time.sleep(min(min_wait, 2.5))
 
 
 def get_s3():
@@ -103,7 +113,21 @@ def db_conn():
     return psycopg2.connect(DB_URL)
 
 
-def call_cerebras(prompt: str, max_tokens: int = 4200, est_tokens: int = 3500) -> dict:
+def parse_json_tolerant(raw_txt: str) -> dict:
+    txt = (raw_txt or "").strip()
+    m = re.search(r"\{[\s\S]*\}", txt)
+    if not m:
+        raise ValueError("No JSON object found in response")
+    blob = m.group(0)
+    try:
+        return json.loads(blob)
+    except json.JSONDecodeError:
+        # Fix common unescaped LaTeX backslashes inside JSON strings
+        fixed = re.sub(r'\\(?!["\\/bfnrtu])', r"\\\\", blob)
+        return json.loads(fixed)
+
+
+def call_cerebras(prompt: str, max_tokens: int = 4200, est_tokens: int = 3200) -> dict:
     body = json.dumps({
         "model": MODEL,
         "messages": [{"role": "user", "content": prompt}],
@@ -113,9 +137,8 @@ def call_cerebras(prompt: str, max_tokens: int = 4200, est_tokens: int = 3500) -
     }).encode("utf-8")
 
     last_err = None
-    for attempt in range(8):
-        TPM.acquire(est_tokens)
-        key = next_key()
+    for attempt in range(5):
+        key_idx, key = acquire_best_key(est_tokens)
         req = urllib.request.Request(
             "https://api.cerebras.ai/v1/chat/completions",
             data=body,
@@ -127,27 +150,24 @@ def call_cerebras(prompt: str, max_tokens: int = 4200, est_tokens: int = 3500) -
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=90) as r:
+            with urllib.request.urlopen(req, timeout=75) as r:
                 d = json.loads(r.read().decode("utf-8"))
             usage = d.get("usage") or {}
             actual = int(usage.get("total_tokens") or est_tokens)
-            TPM.adjust(actual, est_tokens)
-            txt = (d["choices"][0]["message"].get("content") or "").strip()
-            m = re.search(r"\{[\s\S]*\}", txt)
-            if not m:
-                raise ValueError("No JSON object found in response")
-            return json.loads(m.group(0))
+            LIMITERS[key_idx].adjust(actual, est_tokens)
+            txt = d["choices"][0]["message"].get("content") or ""
+            return parse_json_tolerant(txt)
         except urllib.error.HTTPError as e:
             last_err = f"HTTP {e.code}"
             if e.code == 429:
                 ra = e.headers.get("Retry-After")
-                wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else min(25.0, 4.0 + attempt * 3.0)
+                wait = float(ra) if ra and ra.replace(".", "", 1).isdigit() else min(8.0, 1.5 + attempt * 1.5)
                 time.sleep(wait)
                 continue
-            time.sleep(1.5 + attempt)
+            time.sleep(0.8 + attempt * 0.5)
         except Exception as e:
             last_err = str(e)
-            time.sleep(1.2 + attempt)
+            time.sleep(0.5 + attempt * 0.4)
     raise RuntimeError(f"Cerebras failed after retries: {last_err}")
 
 
@@ -172,7 +192,7 @@ def balance_mcqs(mcqs: list) -> list:
     return out
 
 
-def generate_unit(code: str, title: str, sec_title: str, u: tuple) -> tuple[str, dict]:
+def generate_unit(cid: str, code: str, title: str, sec_title: str, u: tuple) -> tuple[str, str, dict]:
     uid, _sec_num, _seq, utitle = u
     notes_prompt = (
         f"Write a complete university lecture note for:\n"
@@ -181,14 +201,13 @@ def generate_unit(code: str, title: str, sec_title: str, u: tuple) -> tuple[str,
         f"Unit: {uid} - {utitle}\n\n"
         "Rules:\n"
         '- Never use the word "Part" anywhere in headings or body.\n'
-        "- Escape all quotes and backslashes properly for strict JSON.\n"
-        "- Return strict JSON ONLY with keys:\n"
+        "- Return strict valid JSON ONLY (escape all quotes/backslashes).\n"
         '  "summary": 3-4 clear sentences summarizing the whole unit.\n'
         '  "notes": array of exactly 5 objects, each {"heading": "...", "body": "..."} '
         "with clear textbook prose (~140-180 words each, bold key terms with **...**, concrete examples).\n"
         '  "key_points": array of exactly 5 concise takeaway strings.'
     )
-    notes_data = call_cerebras(notes_prompt, max_tokens=3600, est_tokens=2800)
+    notes_data = call_cerebras(notes_prompt, max_tokens=3600, est_tokens=2600)
 
     quiz_prompt = (
         f"Write university exam practice questions for:\n"
@@ -196,8 +215,7 @@ def generate_unit(code: str, title: str, sec_title: str, u: tuple) -> tuple[str,
         f"Unit: {uid} - {utitle}\n\n"
         "Rules:\n"
         '- Never use the word "Part".\n'
-        "- Escape all quotes and backslashes properly for strict JSON.\n"
-        "- Return strict JSON ONLY:\n"
+        "- Return strict valid JSON ONLY (escape all quotes/backslashes):\n"
         "{\n"
         '  "quiz": [ 15 MCQ objects, each {"type": "mcq", "stem": "...", '
         '"options": {"A": "...", "B": "...", "C": "...", "D": "..."}, '
@@ -206,10 +224,10 @@ def generate_unit(code: str, title: str, sec_title: str, u: tuple) -> tuple[str,
         '"answer": "Model answer: ...", "explanation": "Marking guide: ..."} ]\n'
         "}"
     )
-    quiz_data = call_cerebras(quiz_prompt, max_tokens=4500, est_tokens=3500)
+    quiz_data = call_cerebras(quiz_prompt, max_tokens=4500, est_tokens=3400)
     mcqs = balance_mcqs(quiz_data.get("quiz") or [])
     theory = quiz_data.get("theory") or []
-    return uid, {
+    return cid, uid, {
         "topic_id": uid,
         "title": utitle,
         "summary": str(notes_data.get("summary") or "").strip(),
@@ -234,7 +252,18 @@ def compute_stats(lessons: dict) -> tuple[int, int, int, int]:
     return len(lessons), words, mcqs, theory
 
 
-def upsert_course_pack(cid, code, title, r2_key, units, words, mcqs, theory):
+def save_course(s3, meta: dict):
+    ordered = {k: meta["lessons"][k] for k in sorted(meta["lessons"].keys())}
+    pack = {
+        "v": 1,
+        "course_id": meta["cid"],
+        "title": meta["title"],
+        "code": meta["code"],
+        "lessons": ordered,
+    }
+    body = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    s3.put_object(Bucket=R2_BUCKET, Key=meta["r2_key"], Body=body, ContentType="application/json")
+    u_n, w_n, m_n, th_n = compute_stats(ordered)
     conn = db_conn()
     try:
         cur = conn.cursor()
@@ -252,16 +281,18 @@ def upsert_course_pack(cid, code, title, r2_key, units, words, mcqs, theory):
                 theory = EXCLUDED.theory,
                 note = EXCLUDED.note,
                 updated_at = NOW()
-        """, (cid, code, title, r2_key, units, words, mcqs, theory))
+        """, (meta["cid"], meta["code"], meta["title"], meta["r2_key"], u_n, w_n, m_n, th_n))
         conn.commit()
     finally:
         conn.close()
+    return u_n, w_n, m_n, th_n
 
 
 def main():
     print(
-        f"Starting Cerebras worker: model={MODEL}, keys={len(CER_KEYS)}, "
-        f"TPM_LIMIT={TPM_LIMIT}, MAX_WORKERS={MAX_WORKERS}, COURSE_LIMIT={COURSE_LIMIT}, GAP_FILL={GAP_FILL}",
+        f"Starting fast Cerebras worker: model={MODEL}, keys={len(CER_KEYS)}, "
+        f"PER_KEY_TPM={PER_KEY_TPM} (total={PER_KEY_TPM * len(CER_KEYS)}), "
+        f"MAX_WORKERS={MAX_WORKERS}, COURSE_LIMIT={COURSE_LIMIT}, GAP_FILL={GAP_FILL}",
         flush=True,
     )
     s3 = get_s3()
@@ -281,97 +312,92 @@ def main():
     rows = cur.fetchall()
     conn.close()
 
-    targets = []
+    queued = []
     for cid, code, title, pack_units, r2_key, db_units in rows:
-        if db_units == 0:
-            continue
-        if pack_units >= db_units:
+        if db_units == 0 or pack_units >= db_units:
             continue
         if pack_units > 0 and not GAP_FILL:
             continue
-        targets.append((cid, code, title, pack_units, r2_key, db_units))
+        queued.append((cid, code, title, pack_units, r2_key, db_units))
 
     if COURSE_LIMIT > 0:
-        targets = targets[:COURSE_LIMIT]
-    print(f"Courses queued (new + gap-fill): {len(targets)}", flush=True)
-    if not targets:
+        queued = queued[:COURSE_LIMIT]
+    if not queued:
         print("Nothing to do!", flush=True)
         return
 
-    t_all = time.perf_counter()
-    for idx, (cid, code, title, pack_units, existing_r2_key, db_units) in enumerate(targets, 1):
-        t0 = time.perf_counter()
-        conn = db_conn()
-        cur = conn.cursor()
+    course_meta: dict[str, dict] = {}
+    all_tasks = []
+
+    conn = db_conn()
+    cur = conn.cursor()
+    for cid, code, title, pack_units, existing_r2_key, db_units in queued:
         cur.execute("SELECT section, title FROM learn.course_sections WHERE course_id = %s ORDER BY section", (cid,))
         sec_map = {s: t for s, t in cur.fetchall()}
         cur.execute("SELECT unit_id, section, seq, title FROM learn.units WHERE course_id = %s ORDER BY section, seq", (cid,))
         units = cur.fetchall()
-        conn.close()
 
         r2_key = existing_r2_key or f"courses/{title}.json"
         lessons = {}
         if pack_units > 0:
             try:
                 raw = s3.get_object(Bucket=R2_BUCKET, Key=r2_key)["Body"].read()
-                lessons = (json.loads(raw).get("lessons") or {})
+                lessons = json.loads(raw).get("lessons") or {}
             except Exception:
                 lessons = {}
 
         pending = [u for u in units if u[0] not in lessons or not (lessons[u[0]].get("notes") and lessons[u[0]].get("quiz"))]
         if not pending:
             continue
-
-        # Group pending units by section to respect minute windows smoothly
-        by_sec: dict[int, list] = {}
-        for u in pending:
-            by_sec.setdefault(u[1], []).append(u)
-
-        failed = []
-        for sec_num in sorted(by_sec.keys()):
-            sec_units = by_sec[sec_num]
-            sec_title = sec_map.get(sec_num, "")
-            with ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(sec_units))) as ex:
-                futs = {ex.submit(generate_unit, code, title, sec_title, u): u for u in sec_units}
-                for f in as_completed(futs):
-                    u = futs[f]
-                    try:
-                        k, rec = f.result()
-                        lessons[k] = rec
-                    except Exception as e:
-                        failed.append((sec_title, u, str(e)))
-
-        # Final retry pass for any failed unit
-        if failed:
-            retries = [(st, u) for st, u, _ in failed]
-            failed = []
-            time.sleep(3.0)
-            for st, u in retries:
-                try:
-                    k, rec = generate_unit(code, title, st, u)
-                    lessons[k] = rec
-                except Exception as e:
-                    failed.append((u[0], str(e)))
-
-        ordered = {k: lessons[k] for k in sorted(lessons.keys())}
-        pack = {
-            "v": 1,
-            "course_id": cid,
-            "title": title,
+        course_meta[cid] = {
+            "cid": cid,
             "code": code,
-            "lessons": ordered,
+            "title": title,
+            "r2_key": r2_key,
+            "db_units": len(units),
+            "remaining": len(pending),
+            "failed": 0,
+            "lessons": lessons,
         }
-        body = json.dumps(pack, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        s3.put_object(Bucket=R2_BUCKET, Key=r2_key, Body=body, ContentType="application/json")
-        u_n, w_n, m_n, th_n = compute_stats(ordered)
-        upsert_course_pack(cid, code, title, r2_key, u_n, w_n, m_n, th_n)
-        print(
-            f"[{idx}/{len(targets)}] {code} ({title}) -> {u_n}/{len(units)} units | "
-            f"{w_n} words | {m_n} MCQs | {th_n} theory | {time.perf_counter()-t0:.1f}s (failed={len(failed)})",
-            flush=True,
-        )
+        for u in pending:
+            all_tasks.append((cid, code, title, sec_map.get(u[1], ""), u))
+    conn.close()
 
-    print(f"DONE in {(time.perf_counter()-t_all)/60:.1f} min!", flush=True)
+    print(f"Queued {len(all_tasks)} units across {len(course_meta)} courses into ONE flat parallel pool...", flush=True)
+    t_all = time.perf_counter()
+    done_units = 0
+    done_courses = 0
+    total_courses = len(course_meta)
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = {ex.submit(generate_unit, *t): t for t in all_tasks}
+        for f in as_completed(futs):
+            cid, code, title, _st, u = futs[f]
+            meta = course_meta[cid]
+            try:
+                _cid, uid, rec = f.result()
+                meta["lessons"][uid] = rec
+            except Exception as e:
+                meta["failed"] += 1
+                print(f"  WARN {code} {u[0]}: {e}", flush=True)
+
+            done_units += 1
+            meta["remaining"] -= 1
+            if done_units % 25 == 0:
+                elapsed = time.perf_counter() - t_all
+                rate = done_units / (elapsed / 60.0) if elapsed > 0 else 0
+                print(f"  ... {done_units}/{len(all_tasks)} units done ({rate:.1f} units/min, {elapsed/60:.1f}m elapsed)", flush=True)
+
+            if meta["remaining"] == 0:
+                u_n, w_n, m_n, th_n = save_course(s3, meta)
+                done_courses += 1
+                print(
+                    f"[{done_courses}/{total_courses}] SAVED {meta['code']} ({meta['title']}) -> "
+                    f"{u_n}/{meta['db_units']} units | {w_n} words | {m_n} MCQs | {th_n} theory (failed={meta['failed']})",
+                    flush=True,
+                )
+
+    print(f"ALL DONE: {done_courses}/{total_courses} courses ({done_units} units) in {(time.perf_counter()-t_all)/60:.1f} min!", flush=True)
 
 
 if __name__ == "__main__":
